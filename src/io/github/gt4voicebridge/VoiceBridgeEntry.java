@@ -22,15 +22,105 @@ public class VoiceBridgeEntry implements IXposedHookLoadPackage {
     private static final String MODE_HARMONY = "harmony";
 
     private static final String CLS_COMMON_UTIL = "health.compact.a.CommonUtil";
-    private static final String CLS_HEX_UTILS = "esa";
-    private static final String CLS_HANDSET_INFO = "oed";
-    private static final String CLS_PHONE_INFO = "oee";
-    private static final String CLS_VOICE_KIT_MGR = "oaj";
-    private static final String CLS_VOICE_SENDER = "oag";
     private static final String CLS_PARSER_IFACE = "com.huawei.hwdevice.phoneprocess.binder.ParserInterface";
     private static final String CLS_SCO_UTILS = "com.huawei.hwdevice.phoneprocess.mgr.hwvoicekitmgr.ScoUtils";
     private static final String CLS_DEVICE_INFO = "com.huawei.health.devicemgr.business.entity.DeviceInfo";
     private static final String CLS_PROPERTY_UTIL = "com.huawei.hiassistant.platform.base.util.PropertyUtil";
+
+    private static final class Profile {
+        final String name;
+        final String[] commonUtilMethods;
+        final String hexUtilsClass;
+        final String hexStrMethod;
+        final String hexByteMethod;
+        final String handsetInfoClass;
+        final String handsetParseMethod;
+        final String handsetBuildMethod;
+        final String phoneInfoClass;
+        final String phoneCalcSizeMethod;
+        final String setterBrand;
+        final String setterManufacturer;
+        final String setterEmuiSdk;
+        final String setterIsHarmony;
+        final String setterHarmonyApi;
+        final String setterHarmonyVer;
+        final String voiceKitMgrClass;
+        final String[] authMethods;
+        final String actionMethod;
+        final String voiceSenderClass;
+        final String voiceSenderMethod;
+
+        Profile(
+                String name,
+                String[] commonUtilMethods,
+                String hexUtilsClass,
+                String hexStrMethod,
+                String hexByteMethod,
+                String handsetInfoClass,
+                String handsetParseMethod,
+                String handsetBuildMethod,
+                String phoneInfoClass,
+                String phoneCalcSizeMethod,
+                String setterBrand,
+                String setterManufacturer,
+                String setterEmuiSdk,
+                String setterIsHarmony,
+                String setterHarmonyApi,
+                String setterHarmonyVer,
+                String voiceKitMgrClass,
+                String[] authMethods,
+                String actionMethod,
+                String voiceSenderClass,
+                String voiceSenderMethod) {
+            this.name = name;
+            this.commonUtilMethods = commonUtilMethods;
+            this.hexUtilsClass = hexUtilsClass;
+            this.hexStrMethod = hexStrMethod;
+            this.hexByteMethod = hexByteMethod;
+            this.handsetInfoClass = handsetInfoClass;
+            this.handsetParseMethod = handsetParseMethod;
+            this.handsetBuildMethod = handsetBuildMethod;
+            this.phoneInfoClass = phoneInfoClass;
+            this.phoneCalcSizeMethod = phoneCalcSizeMethod;
+            this.setterBrand = setterBrand;
+            this.setterManufacturer = setterManufacturer;
+            this.setterEmuiSdk = setterEmuiSdk;
+            this.setterIsHarmony = setterIsHarmony;
+            this.setterHarmonyApi = setterHarmonyApi;
+            this.setterHarmonyVer = setterHarmonyVer;
+            this.voiceKitMgrClass = voiceKitMgrClass;
+            this.authMethods = authMethods;
+            this.actionMethod = actionMethod;
+            this.voiceSenderClass = voiceSenderClass;
+            this.voiceSenderMethod = voiceSenderMethod;
+        }
+    }
+
+    // Verified against com.huawei.health 17.0.11.310 (1700011310) bytecode:
+    // - CommonUtil.bg() is EmuiBuild.c || HarmonyBuild.d (gates HMS silentSignIn in oag.u()), so do NOT hook bg().
+    // - CommonUtil.bd() is SystemInfo.f() (gates oag.a(int) and oec.b(List, DeviceInfo)).
+    // - CommonUtil.bf() is bd() || bg() (gates oag.y()).
+    private static final Profile PROFILE_310 = new Profile(
+            "17.0.11.310",
+            new String[] {"bd", "bf"},
+            "esb", "e", "d",
+            "oec", "c", "b",
+            "oef", "c", "e", "m", "i", "l", "k", "n",
+            "oag", new String[] {"e", "a"}, "a",
+            "oaf", "b");
+
+    // Original profile for com.huawei.health 17.0.11.300:
+    // - Strictly do NOT hook bf() so LoginInit + ThirdPartyProxy + STREAM_VOICE_CALL path stays active.
+    private static final Profile PROFILE_300 = new Profile(
+            "17.0.11.300",
+            new String[] {"be", "bg"},
+            "esa", "b", "d",
+            "oed", "b", "c",
+            "oee", "c", "d", "k", "f", "m", "o", "n",
+            "oaj", new String[] {"b"}, "a",
+            "oag", "c");
+
+    private static final Profile[] PROFILES = new Profile[] {PROFILE_310, PROFILE_300};
 
     private static final ThreadLocal<Integer> VOICE_SCOPE = new ThreadLocal<Integer>() {
         @Override
@@ -73,49 +163,72 @@ public class VoiceBridgeEntry implements IXposedHookLoadPackage {
         }
     }
 
+    private Profile detectProfile(ClassLoader cl) {
+        for (Profile p : PROFILES) {
+            if (isVoiceKitMgrMatch(findClassQuietly(p.voiceKitMgrClass, cl), cl, false)) {
+                return p;
+            }
+        }
+        for (Profile p : PROFILES) {
+            if (isHandsetInfoMatch(findClassQuietly(p.handsetInfoClass, cl), cl, p, false)
+                    && isPhoneInfoMatch(findClassQuietly(p.phoneInfoClass, cl), p, false)) {
+                return p;
+            }
+        }
+        return null;
+    }
+
     private void installHooks(ClassLoader cl, String process) {
+        Profile profile = detectProfile(cl);
+        if (profile == null) {
+            logW("No matching Huawei Health profile detected in " + process
+                    + " (tried 17.0.11.310 and 17.0.11.300)");
+            return;
+        }
+        logI("Detected Huawei Health profile: " + profile.name + " in " + process);
+
         Class<?> commonUtil = findClassQuietly(CLS_COMMON_UTIL, cl);
-        Class<?> hexUtils = verifyHexUtils(findClassQuietly(CLS_HEX_UTILS, cl));
-        Class<?> handsetInfo = verifyHandsetInfo(findClassQuietly(CLS_HANDSET_INFO, cl), cl);
-        Class<?> phoneInfo = verifyPhoneInfo(findClassQuietly(CLS_PHONE_INFO, cl));
-        Class<?> voiceKitMgr = verifyVoiceKitMgr(findClassQuietly(CLS_VOICE_KIT_MGR, cl), cl);
-        Class<?> voiceSender = findClassQuietly(CLS_VOICE_SENDER, cl);
+        Class<?> hexUtils = verifyHexUtils(findClassQuietly(profile.hexUtilsClass, cl), profile);
+        Class<?> handsetInfo = verifyHandsetInfo(findClassQuietly(profile.handsetInfoClass, cl), cl, profile);
+        Class<?> phoneInfo = verifyPhoneInfo(findClassQuietly(profile.phoneInfoClass, cl), profile);
+        Class<?> voiceKitMgr = verifyVoiceKitMgr(findClassQuietly(profile.voiceKitMgrClass, cl), cl);
+        Class<?> voiceSender = findClassQuietly(profile.voiceSenderClass, cl);
 
         if (commonUtil == null) {
-            logW("CommonUtil not found; scoped be()/bg() hook skipped in " + process);
+            logW("CommonUtil not found; scoped hook skipped in " + process);
         } else {
-            hookScopedCommonUtil(commonUtil);
+            hookScopedCommonUtil(commonUtil, profile);
         }
 
         if (handsetInfo == null) {
-            logW("HandsetInfo (oed) not found in " + process);
+            logW("HandsetInfo (" + profile.handsetInfoClass + ") not found in " + process);
         } else {
             int count = hookScopeGuardOnDeclaredMethods(handsetInfo, "HandsetInfo");
             logI("Installed scope guard on HandsetInfo (" + handsetInfo.getName() + "): " + count + " methods");
         }
 
         if (voiceKitMgr == null) {
-            logW("HwVoiceKitManager (oaj) not found in " + process);
+            logW("HwVoiceKitManager (" + profile.voiceKitMgrClass + ") not found in " + process);
         } else {
             int count = hookScopeGuardOnDeclaredMethods(voiceKitMgr, "HwVoiceKitManager");
             logI("Installed scope guard on HwVoiceKitManager (" + voiceKitMgr.getName() + "): " + count + " methods");
-            hookVoiceKitDiagnostics(voiceKitMgr, cl);
+            hookVoiceKitDiagnostics(voiceKitMgr, cl, profile);
             hookHiAiEngineProxy(voiceKitMgr, cl);
         }
 
         if (phoneInfo == null) {
-            logW("PhoneInfo (oee) not found in " + process);
+            logW("PhoneInfo (" + profile.phoneInfoClass + ") not found in " + process);
         } else {
-            hookPhoneInfoSerialization(phoneInfo, hexUtils);
+            hookPhoneInfoSerialization(phoneInfo, hexUtils, profile);
         }
 
         if (voiceSender != null) {
-            hookVoiceSenderDiagnostics(voiceSender);
+            hookVoiceSenderDiagnostics(voiceSender, profile);
         } else {
-            logW("VoiceSender (oag) not found in " + process);
+            logW("VoiceSender (" + profile.voiceSenderClass + ") not found in " + process);
         }
 
-        logI("Hook setup completed in process: " + process);
+        logI("Hook setup completed for profile " + profile.name + " in process: " + process);
     }
 
     private Class<?> findClassQuietly(String name, ClassLoader cl) {
@@ -127,16 +240,16 @@ public class VoiceBridgeEntry implements IXposedHookLoadPackage {
         }
     }
 
-    private Class<?> verifyHexUtils(Class<?> cls) {
+    private Class<?> verifyHexUtils(Class<?> cls, Profile p) {
         if (cls == null) {
             return null;
         }
         try {
-            Method b = cls.getDeclaredMethod("b", String.class);
-            Method d = cls.getDeclaredMethod("d", int.class);
-            if (Modifier.isStatic(b.getModifiers()) && b.getReturnType() == String.class
-                    && Modifier.isStatic(d.getModifiers()) && d.getReturnType() == String.class) {
-                logI("Verified HexUtils: " + cls.getName());
+            Method strMethod = cls.getDeclaredMethod(p.hexStrMethod, String.class);
+            Method byteMethod = cls.getDeclaredMethod(p.hexByteMethod, int.class);
+            if (Modifier.isStatic(strMethod.getModifiers()) && strMethod.getReturnType() == String.class
+                    && Modifier.isStatic(byteMethod.getModifiers()) && byteMethod.getReturnType() == String.class) {
+                logI("Verified HexUtils: " + cls.getName() + " (" + p.hexStrMethod + ", " + p.hexByteMethod + ")");
                 return cls;
             }
         } catch (Throwable t) {
@@ -145,59 +258,86 @@ public class VoiceBridgeEntry implements IXposedHookLoadPackage {
         return null;
     }
 
-    private Class<?> verifyHandsetInfo(Class<?> cls, ClassLoader cl) {
+    private boolean isHandsetInfoMatch(Class<?> cls, ClassLoader cl, Profile p, boolean logFailure) {
         if (cls == null) {
-            return null;
+            return false;
         }
         try {
             Class<?> devInfo = findClassQuietly(CLS_DEVICE_INFO, cl);
             if (devInfo == null) {
-                return null;
+                return false;
             }
-            cls.getDeclaredMethod("b", byte[].class, devInfo);
-            cls.getDeclaredMethod("c", List.class, devInfo);
+            cls.getDeclaredMethod(p.handsetParseMethod, byte[].class, devInfo);
+            cls.getDeclaredMethod(p.handsetBuildMethod, List.class, devInfo);
+            return true;
+        } catch (Throwable t) {
+            if (logFailure) {
+                logW("HandsetInfo signature mismatch on " + cls.getName() + ": " + t.getMessage());
+            }
+            return false;
+        }
+    }
+
+    private Class<?> verifyHandsetInfo(Class<?> cls, ClassLoader cl, Profile p) {
+        if (isHandsetInfoMatch(cls, cl, p, true)) {
             logI("Verified HandsetInfo: " + cls.getName());
             return cls;
-        } catch (Throwable t) {
-            logW("HandsetInfo signature mismatch on " + cls.getName() + ": " + t.getMessage());
         }
         return null;
     }
 
-    private Class<?> verifyPhoneInfo(Class<?> cls) {
+    private boolean isPhoneInfoMatch(Class<?> cls, Profile p, boolean logFailure) {
         if (cls == null) {
-            return null;
+            return false;
         }
         try {
-            Method c = cls.getDeclaredMethod("c", List.class);
+            Method c = cls.getDeclaredMethod(p.phoneCalcSizeMethod, List.class);
             if (c.getReturnType() != int.class) {
-                return null;
+                return false;
             }
-            String[] setters = {"d", "k", "f", "m", "o", "n"};
+            String[] setters = {
+                p.setterBrand,
+                p.setterManufacturer,
+                p.setterEmuiSdk,
+                p.setterIsHarmony,
+                p.setterHarmonyApi,
+                p.setterHarmonyVer
+            };
             for (String s : setters) {
                 Method m = cls.getDeclaredMethod(s, String.class);
                 if (m.getReturnType() != void.class) {
-                    return null;
+                    return false;
                 }
             }
+            return true;
+        } catch (Throwable t) {
+            if (logFailure) {
+                logW("PhoneInfo signature mismatch on " + cls.getName() + ": " + t.getMessage());
+            }
+            return false;
+        }
+    }
+
+    private Class<?> verifyPhoneInfo(Class<?> cls, Profile p) {
+        if (isPhoneInfoMatch(cls, p, true)) {
             logI("Verified PhoneInfo: " + cls.getName());
             return cls;
-        } catch (Throwable t) {
-            logW("PhoneInfo signature mismatch on " + cls.getName() + ": " + t.getMessage());
         }
         return null;
     }
 
-    private Class<?> verifyVoiceKitMgr(Class<?> cls, ClassLoader cl) {
+    private boolean isVoiceKitMgrMatch(Class<?> cls, ClassLoader cl, boolean logFailure) {
         if (cls == null) {
-            return null;
+            return false;
         }
         try {
             Class<?> parserIface = findClassQuietly(CLS_PARSER_IFACE, cl);
             Class<?> scoUtils = findClassQuietly(CLS_SCO_UTILS, cl);
             if (parserIface == null || !parserIface.isAssignableFrom(cls)) {
-                logW("HwVoiceKitManager does not implement ParserInterface: " + cls.getName());
-                return null;
+                if (logFailure) {
+                    logW("HwVoiceKitManager does not implement ParserInterface: " + cls.getName());
+                }
+                return false;
             }
             if (scoUtils != null) {
                 boolean hasScoField = false;
@@ -208,22 +348,31 @@ public class VoiceBridgeEntry implements IXposedHookLoadPackage {
                     }
                 }
                 if (!hasScoField) {
-                    logW("HwVoiceKitManager missing ScoUtils field: " + cls.getName());
-                    return null;
+                    if (logFailure) {
+                        logW("HwVoiceKitManager missing ScoUtils field: " + cls.getName());
+                    }
+                    return false;
                 }
             }
+            return true;
+        } catch (Throwable t) {
+            if (logFailure) {
+                logW("HwVoiceKitManager verification failed on " + cls.getName() + ": " + t.getMessage());
+            }
+            return false;
+        }
+    }
+
+    private Class<?> verifyVoiceKitMgr(Class<?> cls, ClassLoader cl) {
+        if (isVoiceKitMgrMatch(cls, cl, true)) {
             logI("Verified HwVoiceKitManager: " + cls.getName());
             return cls;
-        } catch (Throwable t) {
-            logW("HwVoiceKitManager verification failed on " + cls.getName() + ": " + t.getMessage());
         }
         return null;
     }
 
-    private void hookScopedCommonUtil(Class<?> commonUtil) {
-        // Strictly do NOT hook bf() so LoginInit + ThirdPartyProxy + STREAM_VOICE_CALL path stays active.
-        String[] methods = {"be", "bg"};
-        for (final String name : methods) {
+    private void hookScopedCommonUtil(Class<?> commonUtil, Profile profile) {
+        for (final String name : profile.commonUtilMethods) {
             try {
                 Method m = commonUtil.getDeclaredMethod(name);
                 if (!Modifier.isStatic(m.getModifiers()) || m.getReturnType() != boolean.class) {
@@ -289,18 +438,18 @@ public class VoiceBridgeEntry implements IXposedHookLoadPackage {
         return hooked;
     }
 
-    private void hookPhoneInfoSerialization(final Class<?> phoneInfo, final Class<?> hexUtils) {
+    private void hookPhoneInfoSerialization(final Class<?> phoneInfo, final Class<?> hexUtils, final Profile p) {
         try {
-            final Method mBrand = phoneInfo.getDeclaredMethod("d", String.class);
-            final Method mManufacturer = phoneInfo.getDeclaredMethod("k", String.class);
-            final Method mEmuiSdk = phoneInfo.getDeclaredMethod("f", String.class);
-            final Method mIsHarmony = phoneInfo.getDeclaredMethod("m", String.class);
-            final Method mHarmonyApi = phoneInfo.getDeclaredMethod("o", String.class);
-            final Method mHarmonyVer = phoneInfo.getDeclaredMethod("n", String.class);
-            final Method mCalcSize = phoneInfo.getDeclaredMethod("c", List.class);
+            final Method mBrand = phoneInfo.getDeclaredMethod(p.setterBrand, String.class);
+            final Method mManufacturer = phoneInfo.getDeclaredMethod(p.setterManufacturer, String.class);
+            final Method mEmuiSdk = phoneInfo.getDeclaredMethod(p.setterEmuiSdk, String.class);
+            final Method mIsHarmony = phoneInfo.getDeclaredMethod(p.setterIsHarmony, String.class);
+            final Method mHarmonyApi = phoneInfo.getDeclaredMethod(p.setterHarmonyApi, String.class);
+            final Method mHarmonyVer = phoneInfo.getDeclaredMethod(p.setterHarmonyVer, String.class);
+            final Method mCalcSize = phoneInfo.getDeclaredMethod(p.phoneCalcSizeMethod, List.class);
 
-            final Method mHexStr = hexUtils != null ? hexUtils.getDeclaredMethod("b", String.class) : null;
-            final Method mHexByte = hexUtils != null ? hexUtils.getDeclaredMethod("d", int.class) : null;
+            final Method mHexStr = hexUtils != null ? hexUtils.getDeclaredMethod(p.hexStrMethod, String.class) : null;
+            final Method mHexByte = hexUtils != null ? hexUtils.getDeclaredMethod(p.hexByteMethod, int.class) : null;
 
             XposedBridge.hookMethod(mCalcSize, new XC_MethodHook() {
                 @Override
@@ -328,17 +477,17 @@ public class VoiceBridgeEntry implements IXposedHookLoadPackage {
                             logI("Patched HandsetInfo (1.16) -> BRAND=HUAWEI, MANUFACTURER=HUAWEI, EMUI_SDK=26, mode=" + mode);
                         }
                     } catch (Throwable t) {
-                        logE("Error patching PhoneInfo before c(List)", t);
+                        logE("Error patching PhoneInfo before " + p.phoneCalcSizeMethod + "(List)", t);
                     }
                 }
             });
-            logI("Hooked PhoneInfo.c(List) for HandsetInfo (1.16) patching");
+            logI("Hooked PhoneInfo (" + phoneInfo.getName() + "." + p.phoneCalcSizeMethod + ") for HandsetInfo (1.16) patching");
         } catch (Throwable t) {
-            logE("Failed to hook PhoneInfo.c(List)", t);
+            logE("Failed to hook PhoneInfo." + p.phoneCalcSizeMethod + "(List)", t);
         }
     }
 
-    private void hookVoiceKitDiagnostics(Class<?> voiceKitMgr, ClassLoader cl) {
+    private void hookVoiceKitDiagnostics(Class<?> voiceKitMgr, ClassLoader cl, final Profile p) {
         try {
             Class<?> devInfo = findClassQuietly(CLS_DEVICE_INFO, cl);
             if (devInfo != null) {
@@ -367,27 +516,29 @@ public class VoiceBridgeEntry implements IXposedHookLoadPackage {
             logW("Failed to hook HwVoiceKitManager.getResult: " + t.getMessage());
         }
 
-        try {
-            Method authMethod = XposedHelpers.findMethodExactIfExists(voiceKitMgr, "b", String.class, String.class);
-            if (authMethod != null && authMethod.getReturnType() == void.class) {
-                XposedBridge.hookMethod(authMethod, new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        String uid = (String) param.args[0];
-                        String token = (String) param.args[1];
-                        boolean hasUid = uid != null && !uid.isEmpty();
-                        int tokenLen = token == null ? 0 : token.length();
-                        logI("VoiceKit HuaweiAT update -> hasUid=" + hasUid + ", tokenLen=" + tokenLen);
-                    }
-                });
-                logI("Hooked HwVoiceKitManager.b(uid, token) diagnostics");
+        for (final String authName : p.authMethods) {
+            try {
+                Method authMethod = XposedHelpers.findMethodExactIfExists(voiceKitMgr, authName, String.class, String.class);
+                if (authMethod != null && authMethod.getReturnType() == void.class) {
+                    XposedBridge.hookMethod(authMethod, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            String uid = (String) param.args[0];
+                            String token = (String) param.args[1];
+                            boolean hasUid = uid != null && !uid.isEmpty();
+                            int tokenLen = token == null ? 0 : token.length();
+                            logI("VoiceKit HuaweiAT update (" + authName + ") -> hasUid=" + hasUid + ", tokenLen=" + tokenLen);
+                        }
+                    });
+                    logI("Hooked HwVoiceKitManager." + authName + "(uid, token) diagnostics");
+                }
+            } catch (Throwable t) {
+                logW("Failed to hook HwVoiceKitManager." + authName + "(String,String): " + t.getMessage());
             }
-        } catch (Throwable t) {
-            logW("Failed to hook HwVoiceKitManager.b(String,String): " + t.getMessage());
         }
 
         try {
-            Method actionMethod = XposedHelpers.findMethodExactIfExists(voiceKitMgr, "a", int.class);
+            Method actionMethod = XposedHelpers.findMethodExactIfExists(voiceKitMgr, p.actionMethod, int.class);
             if (actionMethod != null && actionMethod.getReturnType() == void.class) {
                 XposedBridge.hookMethod(actionMethod, new XC_MethodHook() {
                     @Override
@@ -395,10 +546,10 @@ public class VoiceBridgeEntry implements IXposedHookLoadPackage {
                         logI("VoiceKit handleVoiceKit action=" + param.args[0]);
                     }
                 });
-                logI("Hooked HwVoiceKitManager.a(int) diagnostics");
+                logI("Hooked HwVoiceKitManager." + p.actionMethod + "(int) diagnostics");
             }
         } catch (Throwable t) {
-            logW("Failed to hook HwVoiceKitManager.a(int): " + t.getMessage());
+            logW("Failed to hook HwVoiceKitManager." + p.actionMethod + "(int): " + t.getMessage());
         }
     }
 
@@ -515,9 +666,9 @@ public class VoiceBridgeEntry implements IXposedHookLoadPackage {
         f.set(null, value);
     }
 
-    private void hookVoiceSenderDiagnostics(Class<?> voiceSender) {
+    private void hookVoiceSenderDiagnostics(Class<?> voiceSender, final Profile p) {
         try {
-            Method send = XposedHelpers.findMethodExactIfExists(voiceSender, "c", String.class, int.class);
+            Method send = XposedHelpers.findMethodExactIfExists(voiceSender, p.voiceSenderMethod, String.class, int.class);
             if (send != null && Modifier.isStatic(send.getModifiers()) && send.getReturnType() == void.class) {
                 XposedBridge.hookMethod(send, new XC_MethodHook() {
                     @Override
@@ -527,10 +678,10 @@ public class VoiceBridgeEntry implements IXposedHookLoadPackage {
                         logI("VoiceKit TX sid=49 cid=" + cid + " hexLen=" + (hex == null ? 0 : hex.length()));
                     }
                 });
-                logI("Hooked VoiceSender (oag.c) diagnostics");
+                logI("Hooked VoiceSender (" + voiceSender.getName() + "." + p.voiceSenderMethod + ") diagnostics");
             }
         } catch (Throwable t) {
-            logW("Failed to hook VoiceSender.c: " + t.getMessage());
+            logW("Failed to hook VoiceSender." + p.voiceSenderMethod + ": " + t.getMessage());
         }
     }
 
