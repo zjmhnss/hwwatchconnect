@@ -2,5 +2,6 @@
 <resources>
     <string-array name="xposed_scope">
         <item>com.huawei.health</item>
+        <item>com.autonavi.minimap</item>
     </string-array>
 </resources>

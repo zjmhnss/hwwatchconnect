@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.util.Log;
 import de.robv.android.xposed.IXposedHookLoadPackage;
+import de.robv.android.xposed.IXposedHookZygoteInit;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
@@ -14,7 +15,7 @@ import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 
-public class VoiceBridgeEntry implements IXposedHookLoadPackage {
+public class VoiceBridgeEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit {
     private static final String TAG = "GT4VoiceBridge";
     private static final String TARGET_PKG = "com.huawei.health";
     private static final String MODE_PROP = "debug.gt4voice.mode";
@@ -148,8 +149,22 @@ public class VoiceBridgeEntry implements IXposedHookLoadPackage {
     }
 
     @Override
+    public void initZygote(StartupParam startupParam) throws Throwable {
+        if (startupParam != null) {
+            AmapWearBridgeEntry.setModulePath(startupParam.modulePath);
+        }
+    }
+
+    @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
-        if (lpparam == null || !TARGET_PKG.equals(lpparam.packageName)) {
+        if (lpparam == null) {
+            return;
+        }
+        if (AmapWearBridgeEntry.TARGET_PKG.equals(lpparam.packageName)) {
+            AmapWearBridgeEntry.handleLoadPackage(lpparam);
+            return;
+        }
+        if (!TARGET_PKG.equals(lpparam.packageName)) {
             return;
         }
         String process = lpparam.processName;
